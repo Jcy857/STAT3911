@@ -1,0 +1,504 @@
+# Install the required packages
+```{r}
+library("ggplot2")
+library("dplyr")
+library("quantmod")
+library("rvest")
+library("readr")
+library("stringr")
+library("tidyverse")
+library("reticulate")
+```
+
+# Set the working directory to the project root
+```{r}
+project_dir <- this.path::here()
+setwd(project_dir)
+# Use the virtual environment created with Python 3.12 and PyTorch
+use_virtualenv(file.path(project_dir, ".venv"), required = TRUE)
+py_config()
+getwd()
+```
+
+# Get all tickers from the S&P 500 index
+```{r}
+tickers <- read_html(
+  "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+) |>
+  html_table() |>
+  _[[1]] |>
+  select(Symbol) |>
+  pull()
+head(tickers)
+```
+
+# Get the stock data from Yahoo Finance for all the tickers and save it to a cache folder
+```{r, results='hide', message=FALSE}
+pb <- txtProgressBar(min = 0, max = length(tickers), style = 3)
+for (ticker in tickers) {
+  setTxtProgressBar(pb, which(ticker == tickers))
+  # Replace dots with dashes for Yahoo Finance compatibility
+  ticker <- str_replace_all(ticker, "\\.", "-")
+  tryCatch({
+    dir.create("cache", showWarnings = FALSE)
+    if (file.exists(paste0("cache/", ticker, ".csv"))) {
+      next
+    }
+    df <- loadSymbols(
+                      Symbols = ticker,
+                      from = "2020-01-01",
+                      to = "2026-03-31",
+                      auto.assign = FALSE) |>
+      as.data.frame() |>
+      rownames_to_column(var = "Date") |>
+      select(Date, ends_with("Close"))
+    write_csv(df, paste0("cache/", ticker, ".csv"))
+  }, error = function(e) {
+    message(
+      paste("Error occurred while loading data for", ticker, ": ", e$message)
+    )
+  })
+}
+close(pb)
+```
+
+# Combine all the close prices into a single data frame for train set from 2020-01-01 to 2025-12-31 and save it as train.csv for faster loading in the future
+```{r}
+close_data <- data.frame(Date = as.Date(character()))
+
+# Cache the combined close data for faster loading in the future
+if (file.exists(paste0("train.csv"))) {
+  close_data <- read_csv("train.csv")
+} else {
+  for (ticker in tickers) {
+    ticker <- str_replace_all(ticker, "\\.", "-")
+    df <- read_csv(paste0("cache/", ticker, ".csv"), show_col_types = FALSE)
+    close_data <- full_join(close_data, df, by = "Date")
+    close_data <- close_data[
+                             close_data$Date >= as.Date(
+                               "2020-01-01"
+                             ) & close_data$Date <= as.Date(
+                               "2025-12-31"
+                             ), ]
+  }
+  write_csv(close_data, "train.csv")
+}
+close_data[is.na(close_data)] <- 0
+head(close_data)
+```
+
+# Combine all the close prices into a single data frame for test set from 2026-01-01 to 2026-03-31 and save it as test.csv for faster loading in the future
+```{r}
+close_data <- data.frame(Date = as.Date(character()))
+
+# Cache the combined close data for faster loading in the future
+if (file.exists(paste0("test.csv"))) {
+  close_data <- read_csv("test.csv")
+} else {
+  for (ticker in tickers) {
+    ticker <- str_replace_all(ticker, "\\.", "-")
+    df <- read_csv(paste0("cache/", ticker, ".csv"), show_col_types = FALSE)
+    close_data <- full_join(close_data, df, by = "Date")
+    close_data <- close_data[
+                             close_data$Date >= as.Date(
+                               "2026-01-01"
+                             ) & close_data$Date <= as.Date(
+                               "2026-03-31"
+                             ), ]
+  }
+  write_csv(close_data, "test.csv")
+}
+close_data[is.na(close_data)] <- 0
+head(close_data)
+```
+
+# Get the weights of the S&P 500 companies from the Slickcharts website
+```{r}
+weights <- read_html("https://www.slickcharts.com/sp500") |>
+  html_table() |>
+  _[[1]] |>
+  select(Symbol, Weight) |>
+  mutate(
+    Symbol = str_replace_all(Symbol, "\\.", "-"),
+    Weight = as.numeric(str_replace_all(Weight, "%", "")) / 100
+  )
+head(weights)
+```
+
+# Calculate the weighted close price for each company and sum them to get the S&P 500 index value
+```{r}
+weighted_close_data <- close_data |>
+  pivot_longer(-Date, names_to = "Symbol", values_to = "Close") |>
+  mutate(Symbol = str_replace_all(Symbol, "\\.Close", "")) |>
+  left_join(weights, by = "Symbol") |>
+  mutate(Weighted_Close = Close * Weight) |>
+  group_by(Date) |>
+  summarise(SP500 = sum(Weighted_Close, na.rm = TRUE))
+print(weighted_close_data)
+```
+
+# Model training
+```{python}
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import pandas as pd
+import os
+import time
+from typing import Tuple
+from train import ControlSubNet, StochasticControlModel, train_portfolio
+
+# Load data
+df = pd.read_csv("train.csv")
+if "Date" in df.columns:
+    df["Date"] = pd.to_datetime(df["Date"])
+    df = df.set_index("Date")
+df = df.dropna(axis=1)
+
+# Hyper-parameters
+T = 20
+TARGET_SHARES = 1000.0
+IMPACT_FACTOR = 0.0001
+STATE_DIM = 10
+CONTROL_DIM = 10
+HIDDEN_DIM = 100 
+IMPACT_DIM = 3
+BATCH_SIZE = 64 
+NUM_ITERATIONS = 1000 #15000
+LR = 0.001
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+for T in [20, 25, 30]:
+  start_time = time.time()
+
+  # Convert to PyTorch tensor
+  prices = torch.tensor(df.values[:, :STATE_DIM], dtype=torch.float32, device=DEVICE)
+
+  # Train the model
+  model = train_portfolio(
+      prices=prices,
+      target_shares=TARGET_SHARES,
+      T=T,
+      state_dim=STATE_DIM,
+      control_dim=CONTROL_DIM,
+      hidden_dim=HIDDEN_DIM,
+      impact_dim=IMPACT_DIM,
+      impact_factor=IMPACT_FACTOR,
+      batch_size=BATCH_SIZE,
+      num_iterations=NUM_ITERATIONS,
+      lr=LR,
+      device=DEVICE
+  )    
+
+
+  # Save model
+  torch.save(model.state_dict(), "sde_model.pt")
+  print("Model saved as 'sde_model.pt'")
+
+  end_time = time.time()
+  elapsed = end_time - start_time
+  print(f"Run time for T={T}: {elapsed:.2f} seconds")
+```
+
+# Cost curve
+```{r, fig.width=8, fig.height=6}
+if (file.exists(paste0("cost_30.csv"))) {
+  cost_30_data <- read_csv("cost_30.csv")
+} else {
+  cat("cost_30.csv does not exist! Please run train.py with T = 30 first.")
+}
+
+if (file.exists(paste0("cost_25.csv"))) {
+  cost_25_data <- read_csv("cost_25.csv")
+} else {
+  cat("cost_25.csv does not exist! Please run train.py with T = 25 first.")
+}
+
+if (file.exists(paste0("cost_20.csv"))) {
+  cost_20_data <- read_csv("cost_20.csv")
+} else {
+  cat("cost_20.csv does not exist! Please run train.py with T = 20 first.")
+}
+
+if (file.exists(paste0("no_impact_cost.csv"))) {
+  no_impact_cost_data <- read_csv("no_impact_cost.csv")
+} else {
+  cat("no_impact_cost.csv does not exist! Please run inference.py first.")
+}
+
+if (file.exists(paste0("analytical_cost_30.csv"))) {
+  analytical_cost_30_data <- read_csv("analytical_cost_30.csv")
+} else {
+  cat("analytical_cost_30.csv does not exist! Please run inference.py first.")
+}
+
+if (file.exists(paste0("analytical_cost_25.csv"))) {
+  analytical_cost_25_data <- read_csv("analytical_cost_25.csv")
+} else {
+  cat("analytical_cost_25.csv does not exist! Please run inference.py first.")
+}
+
+if (file.exists(paste0("analytical_cost_20.csv"))) {
+  analytical_cost_20_data <- read_csv("analytical_cost_20.csv")
+} else {
+  cat("analytical_cost_20.csv does not exist! Please run inference.py first.")
+}
+
+no_impact_cost <- no_impact_cost_data$No_Impact_Cost
+analytical_cost_20 <- analytical_cost_20_data$Analytical_Optimal_Cost
+analytical_cost_25 <- analytical_cost_25_data$Analytical_Optimal_Cost
+analytical_cost_30 <- analytical_cost_30_data$Analytical_Optimal_Cost
+
+relative_cost_1 <- ggplot() +
+  geom_line(cost_20_data,
+            mapping = aes(x = Iteration,
+                          y = (Cost - no_impact_cost) / no_impact_cost,
+                          color = "T = 20")) +
+  geom_hline(yintercept = (analytical_cost_20 - no_impact_cost) / no_impact_cost,
+             color = "blue", linetype = "dashed") +
+  annotate("text", x = 10000, y = 50, label = "Analytical Cost for T = 20", hjust = 0) +
+  xlim(0, 15000) +
+  labs(y = "Relative trading cost", color = "Time horizon") +
+  theme(
+    legend.position = c(1, 1),
+    legend.justification = c(1, 1),
+    legend.background = element_blank()
+  )
+ggsave("plot1.png", relative_cost_1)
+
+relative_cost_2 <- ggplot() +
+  geom_line(cost_25_data,
+            mapping = aes(x = Iteration,
+                          y = (Cost - no_impact_cost) / no_impact_cost,
+                          color = "T = 25")) +
+  geom_hline(yintercept = (analytical_cost_25 - no_impact_cost) / no_impact_cost,
+             color = "blue", linetype = "dashed") +
+  annotate("text", x = 10000, y = 50, label = "Analytical Cost for T = 25", hjust = 0) +
+  xlim(0, 15000) +
+  labs(y = "Relative trading cost", color = "Time horizon") +
+  theme(
+    legend.position = c(1, 1),
+    legend.justification = c(1, 1),
+    legend.background = element_blank()
+  )
+ggsave("plot2.png", relative_cost_2)
+
+relative_cost_3 <- ggplot() +
+  geom_line(cost_30_data,
+            mapping = aes(x = Iteration,
+                          y = (Cost - no_impact_cost) / no_impact_cost,
+                          color = "T = 30")) +
+  geom_hline(yintercept = (analytical_cost_30 - no_impact_cost) / no_impact_cost,
+             color = "blue", linetype = "dashed") +
+  annotate("text", x = 10000, y = 50, label = "Analytical Cost for T = 30", hjust = 0) +
+  xlim(0, 15000) +
+  labs(y = "Relative trading cost", color = "Time horizon") +
+  theme(
+    legend.position = c(1, 1),
+    legend.justification = c(1, 1),
+    legend.background = element_blank()
+  )
+ggsave("plot3.png", relative_cost_3)
+
+```
+
+# Control curve
+```{r, fig.width=8, fig.height=6}
+if (file.exists(paste0("control_30.csv"))) {
+  control_30_data <- read_csv("control_30.csv")
+} else {
+  cat("control_30.csv does not exist! Please run train.py with T = 30 first.")
+}
+
+if (file.exists(paste0("control_25.csv"))) {
+  control_25_data <- read_csv("control_25.csv")
+} else {
+  cat("control_25.csv does not exist! Please run train.py with T = 25 first.")
+}
+
+if (file.exists(paste0("control_20.csv"))) {
+  control_20_data <- read_csv("control_20.csv")
+} else {
+  cat("control_20.csv does not exist! Please run train.py with T = 20 first.")
+}
+
+if (file.exists(paste0("analytical_control_30.csv"))) {
+  analytical_control_30_data <- read_csv("analytical_control_30.csv", col_names = FALSE)
+} else {
+  cat("analytical_control_30.csv does not exist! Please run inference.py first.")
+}
+
+if (file.exists(paste0("analytical_control_25.csv"))) {
+  analytical_control_25_data <- read_csv("analytical_control_25.csv", col_names = FALSE)
+} else {
+  cat("analytical_control_25.csv does not exist! Please run inference.py first.")
+}
+
+if (file.exists(paste0("analytical_control_20.csv"))) {
+  analytical_control_20_data <- read_csv("analytical_control_20.csv", col_names = FALSE)
+} else {
+  cat("analytical_control_20.csv does not exist! Please run inference.py first.")
+}
+control_30 <- control_30_data$Control
+control_25 <- control_25_data$Control
+control_20 <- control_20_data$Control
+
+relative_control <- ggplot() +
+  geom_line(control_20_data,
+            mapping = aes(x = Iteration,
+                          y = control_20,
+                          color = "T = 20")) +
+  geom_line(control_25_data,
+              mapping = aes(x = Iteration,
+                            y = control_25,
+                            color = "T = 25")) +
+  geom_line(control_30_data,
+              mapping = aes(x = Iteration,
+                            y = control_30,
+                            color = "T = 30")) +
+  labs(y = "Relative error for the controls", color = "Time horizon") +
+  theme(
+    legend.position = c(1, 1),
+    legend.justification = c(1, 1),
+    legend.background = element_blank()
+  )
+ggsave("plot4.png", relative_control)
+```
+# Cost curve 2
+```{r, fig.width=8, fig.height=6}
+sample_every_100 <- function(df) {
+  df |> slice(seq(1, n(), by = 1))
+}
+
+if (file.exists("cost_30.csv")) {
+  cost_30_data <- read_csv("cost_30.csv") |> sample_every_100()
+} else {
+  cat("cost_30.csv does not exist! Please run train.py with T = 30 first.")
+}
+
+if (file.exists("cost_25.csv")) {
+  cost_25_data <- read_csv("cost_25.csv") |> sample_every_100()
+} else {
+  cat("cost_25.csv does not exist! Please run train.py with T = 25 first.")
+}
+
+if (file.exists("cost_20.csv")) {
+  cost_20_data <- read_csv("cost_20.csv") |> sample_every_100()
+} else {
+  cat("cost_20.csv does not exist! Please run train.py with T = 20 first.")
+}
+
+if (file.exists("no_impact_cost.csv")) {
+  no_impact_cost_data <- read_csv("no_impact_cost.csv")
+} else {
+  cat("no_impact_cost.csv does not exist! Please run inference.py first.")
+}
+
+if (file.exists("analytical_cost.csv")) {
+  analytical_cost_data <- read_csv("analytical_cost.csv")
+} else {
+  cat("analytical_cost.csv does not exist! Please run inference.py first.")
+}
+
+no_impact_cost <- no_impact_cost_data$No_Impact_Cost
+analytical_cost <- analytical_cost_data$Analytical_Optimal_Cost
+
+relative_cost <- ggplot() +
+  geom_line(cost_20_data,
+              mapping = aes(x = Iteration,
+                            y = (Cost - no_impact_cost) / no_impact_cost,
+                            color = "T = 20")) +
+  geom_line(cost_25_data,
+              mapping = aes(x = Iteration,
+                            y = (Cost - no_impact_cost) / no_impact_cost,
+                            color = "T = 25"),
+              method = "loess", se = FALSE) +
+  geom_line(cost_30_data,
+              mapping = aes(x = Iteration,
+                            y = (Cost - no_impact_cost) / no_impact_cost,
+                            color = "T = 30"),
+              method = "loess", se = FALSE) +
+  geom_hline(yintercept = (analytical_cost - no_impact_cost) / no_impact_cost,
+             color = "blue", linetype = "dashed") +
+  labs(y = "Relative trading cost", color = "Time horizon") +
+  theme(
+    legend.position = c(1, 1),
+    legend.justification = c(1, 1),
+    legend.background = element_blank()
+  ) +
+  scale_y_continuous(limits = c(-0.5, 10.0))
+
+ggsave("plot3.png", relative_cost)
+```
+
+# Control curve 2
+```{r, fig.width=8, fig.height=6}
+if (file.exists(paste0("control_30.csv"))) {
+  control_30_data <- read_csv("control_30.csv")
+} else {
+  cat("control_30.csv does not exist! Please run train.py with T = 30 first.")
+}
+
+if (file.exists(paste0("control_25.csv"))) {
+  control_25_data <- read_csv("control_25.csv")
+} else {
+  cat("control_25.csv does not exist! Please run train.py with T = 25 first.")
+}
+
+if (file.exists(paste0("control_20.csv"))) {
+  control_20_data <- read_csv("control_20.csv")
+} else {
+  cat("control_20.csv does not exist! Please run train.py with T = 20 first.")
+}
+
+if (file.exists(paste0("analytical_control_30.csv"))) {
+  analytical_control_30_data <- read_csv("analytical_control_30.csv", col_names = FALSE)
+} else {
+  cat("analytical_control_30.csv does not exist! Please run inference.py first.")
+}
+
+if (file.exists(paste0("analytical_control_25.csv"))) {
+  analytical_control_25_data <- read_csv("analytical_control_25.csv", col_names = FALSE)
+} else {
+  cat("analytical_control_25.csv does not exist! Please run inference.py first.")
+}
+
+if (file.exists(paste0("analytical_control_20.csv"))) {
+  analytical_control_20_data <- read_csv("analytical_control_20.csv", col_names = FALSE)
+} else {
+  cat("analytical_control_20.csv does not exist! Please run inference.py first.")
+}
+control_30 <- control_30_data$Control
+control_25 <- control_25_data$Control
+control_20 <- control_20_data$Control
+
+relative_cost <- ggplot() +
+  geom_smooth(control_20_data,
+              mapping = aes(x = Iteration,
+                            y = control_20,
+                            color = "T = 20"),
+              method = "loess",
+              se = TRUE) +
+  geom_smooth(control_25_data,
+              mapping = aes(x = Iteration,
+                            y = control_25,
+                            color = "T = 25"),
+              method = "loess",
+              se = TRUE) +
+  geom_smooth(control_30_data,
+              mapping = aes(x = Iteration,
+                            y = control_30,
+                            color = "T = 30"),
+              method = "loess",
+              se = TRUE) +
+  labs(y = "Relative error for the controls", color = "Time horizon") +
+  theme(
+    legend.position = c(1, 1),
+    legend.justification = c(1, 1),
+    legend.background = element_blank()
+  ) +
+  scale_y_continuous(limits = c(-0.5, 10.0))
+ggsave("plot4.png", relative_cost)
+```
+
+
